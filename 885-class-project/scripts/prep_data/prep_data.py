@@ -161,3 +161,20 @@ summary = pd.DataFrame({
 summary["total_dropped"] = summary["dubious_cloned_pseudogene_blocked"] + summary["NA_scores"]
 print(summary)
 summary.to_csv(f"{GENE_OUT_DIR}/summary_of_dropped_genes.csv",sep="\t")
+
+na_by_gene = (dropped_NA
+              .assign(missing=1)
+              .pivot_table(index="UID", columns="strain", values="missing",
+                           fill_value=0, aggfunc="max")
+              .astype(int))
+na_by_gene["n_strains_missing_1_if_missing"] = na_by_gene.sum(axis=1)
+na_by_gene = na_by_gene.sort_values("n_strains_missing_1_if_missing", ascending=False)
+na_by_gene.to_csv(f"{GENE_OUT_DIR}/NA_genes_by_strain.tsv", sep="\t")
+
+n_strains = long_fs["strain"].nunique()
+union = na_by_gene.index
+intersect = na_by_gene.index[na_by_gene.n_strains_missing_1_if_missing == n_strains]
+
+print(f"union     {len(union):5d} genes missing in at least one strain")
+print(f"intersect {len(intersect):5d} genes missing in all {n_strains} strains")
+# print(na_by_gene.n_strains_missing_1_if_missing.value_counts().sort_index())

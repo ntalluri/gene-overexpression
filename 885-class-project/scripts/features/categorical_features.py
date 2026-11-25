@@ -45,22 +45,18 @@ class CategoricalFeatures:
         self.add_indicator = add_indicator
         self.fill_value = fill_value
 
+    
     def fit(self, train):
         """
-        Return train as is. No pruning done at the moment.
-        
-        Store all of the column feature names. Currently splitting on genes so all of the 
-        columns / features will be used for each gene across train/val/test.
+        Fix the feature columns and the indicator columns.
 
-        Some genes have NaN values for some of the features. Instead of removing that feature,
-        I am adding an option to add an indicator column per feature to show what is missing or not. 
+        train is unused. No pruning happens, and an indicator is added for
+        every column rather than only the ones with a NaN among train genes,
+        so there is no train statistic to compute. Prune or count here if that
+        changes.
         """
-        # TODO maybe remove a feature that is missing for X% of the genes
         self.keep_cols = list(self.table.columns)
-
-        # One indicator per column that has indicates any NaN among the train genes.
         self.indicators = list(self.table.columns) if self.add_indicator else []
-        
         return self
 
 

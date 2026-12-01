@@ -39,7 +39,7 @@ dups = yorf_ids[yorf_ids.duplicated(keep=False)].sort_values()
 print(f"{yorf_ids.duplicated().sum()} exact duplicates: {dups.tolist()}")
 
 # Are all YORF ids in SGD?
-orfs = sgd[sgd["Feature type"] == "ORF"]  # "CDS" is the other option
+orfs = sgd[sgd["Feature type"] == "CDS"]  # "CDS" is the other option
 orf_values = set(orfs.astype(str).stack().str.strip())
 missing = yorf_ids[~yorf_ids.isin(orf_values)].tolist()
 print(f"Missing YORF ids from SGD after checking if my YORF ids were ORFs {len(yorf_ids) - len(missing)}/{len(yorf_ids)} IDs found; missing: {missing}")
@@ -53,7 +53,7 @@ print(f"Missing YORF ids from SGD after checking if my YORF ids were ORFs {len(y
 
 # Pseudogenes and blocked reading frames are separate feature types in SGD,
 # not ORF qualifiers, so they are not caught by the "Dubious" filter below.
-nonfunctional_types = ["pseudogene", "blocked reading frame"]
+nonfunctional_types = [] # ["pseudogene", "blocked reading frame"] # we can add back these if we want to remove them, for now we are keeping them
 nonfunctional_ids = set(
     sgd.loc[sgd["Feature type"].isin(nonfunctional_types), "Feature name"]
     .astype(str).str.strip()

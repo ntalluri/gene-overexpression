@@ -7,11 +7,13 @@ set -euo pipefail
 export LC_ALL=C   # same sort order for both ID lists (comm needs this)
 
 PREP=data/genes/prepped
-IN=data/genes/yorf_filtered_idmapping_2026_11_05.fasta.gz
+IN=data/genes/yorf_filtered_idmapping_2026_12_01.fasta.gz
 OUT=$PREP/clean.fasta
 MAP=$PREP/mapping_from_yorf_filtered_to_uniprot.tsv
 MISSING=$PREP/missing_from_fasta.txt
 ID_COL_NAME=Entry  # MAP column holding UniProt accessions
+
+echo "using $IN"
 
 # add the prepped folder if it doesn't exist
 mkdir -p "$PREP"

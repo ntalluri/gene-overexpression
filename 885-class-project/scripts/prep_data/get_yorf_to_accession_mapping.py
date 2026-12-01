@@ -5,6 +5,7 @@ OUT_DIR = Path("data/genes/prepped")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 def prep_mapping(mapping_path, yorf_path, out_name, expected_missing, expected_duplicates):
+    print(f"using {mapping_path}")
     id_mapping = pd.read_csv(mapping_path, sep="\t", header=0)  # .gz is decompressed automatically
     yorf_set = set(pd.read_csv(yorf_path, header=0, names=["Feature name"])["Feature name"].astype(str).str.strip())
 
@@ -52,10 +53,10 @@ def prep_mapping(mapping_path, yorf_path, out_name, expected_missing, expected_d
 
 
 prep_mapping(
-    "data/genes/yorf_filtered_idmapping_2026_11_05.tsv.gz", # TODO: update to a new mapping
+    "data/genes/yorf_filtered_idmapping_2026_12_01.tsv.gz",
     # comes from uniprot using yorf_ids_filtered.csv and maps Gene_names to Uniprot Swiss prot ids, should contain the columns ['From', 'Entry', 'Entry Name', 'Gene Names', 'Organism', 'Length', 'Sequence']
     "data/genes/prepped/yorf_ids_filtered.csv",  # comes from scripts/prep_data.py
     "mapping_from_yorf_filtered_to_uniprot.tsv", # output file
     expected_missing={"YNL030W", "YKR059W", "YNL031C"}, # these genes encode a protein identical to a paralog, so UniProt returns one entry for the pair
-    expected_duplicates={"YNL015W", "YNL067W-B"}, # these genes return X different proteins each
+    expected_duplicates={"YNL067W-B"}, # these genes return X different proteins each
 )

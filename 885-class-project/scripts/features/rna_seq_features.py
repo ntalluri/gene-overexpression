@@ -106,5 +106,3 @@ class RnaSeqFeatures:
         """
         genes = df[GENE_COL].drop_duplicates()
         return genes[~genes.isin(self.table[GENE_COL])].to_numpy()
-
-    

@@ -3,27 +3,25 @@ Per-strain ridge regression: gene features -> fitness_score.
 
 One model per strain, fit on the train genes that strain actually measured.
 
-Features are per gene, so a gene's feature row is identical across strains;
-only the target values and the gene subsets change.
+Every alpha in ALPHAS is fit, scored on val, and thrown away except the best
+one per strain, so only the winners are saved.
 
-Predictions are written to disk so a new metric does not require refitting.
-
-example command to run: 
+example command to run:
 
 python -m scripts.models.ridge --split random (or smart) --data categorical continuous rnaseq (must include at least one feature type)
 """
 
 import argparse
 import os
+import time
+
+from functools import partial
 
 import numpy as np
 import pandas as pd
-
-from functools import partial
 import joblib
 
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_squared_error # TODO make this just a seperate script to run the metrics on the predictions that are saved
 
 from scripts.features.categorical_features import CategoricalFeatures
 from scripts.features.continuous_features import ContinuousFeatures
@@ -36,134 +34,180 @@ GENE_COL = "UID"
 STRAIN_COL = "strain"
 Y_COL = "fitness_score"
 
-# Ridge penalty grid. One alpha is chosen per strain by val MSE in evaluate.ridge_evaluate
-ALPHAS = np.logspace(1, 6, 25)
+
+# Ridge penalty grid. One alpha is chosen per strain by val r2.
+#
+# The floor is 10, not 0.001: the feature matrices are collinear enough that
+# the normal equations are near-singular below that, and those alphas never
+# win anyway. Log spacing because alpha acts multiplicatively, so the ratio
+# between neighbours is what matters, not the difference.
+ALPHAS =  np.logspace(0, 6, 101)
 
 # Add the next data type here. The key is what --data accepts, the string is
 # its --help line.
 BLOCKS = {
-    "categorical": (partial(CategoricalFeatures, add_indicator=True, fill_value=0.0), # keeping it as fill 0.0
+    "categorical": (partial(CategoricalFeatures, add_indicator=True, fill_value=0.0),
                     "0/1 annotation indicators (GO terms, RBP targets, regulator "
-                    "targets). NaN filled with 0 or None, plus one missing__ indicator "
+                    "targets). NaN filled with 0, plus one missing__ indicator "
                     "per column"),
 
-    "continuous": (partial(ContinuousFeatures, add_indicator=True, fill="median", standardize=True), # keeping it as median and normalize true
+    "continuous": (partial(ContinuousFeatures, add_indicator=True, fill="median",
+                           standardize=True),
                    "per-gene measurements and sequence properties (abundance, "
                    "half-life, length, composition, disorder). NaN filled with the "
-                   "train median, mean, or None, then standardized / normalized on train, plus one missing__ "
+                   "train median, then standardized on train, plus one missing__ "
                    "indicator per column"),
-    "rnaseq": (partial(RnaSeqFeatures, add_indicator=True, fill="median", standardize=False), # already log2, not normalized further
+
+    "rnaseq": (partial(RnaSeqFeatures, add_indicator=True, fill="median",
+                       standardize=False),
                "edgeR log2 expression ratio per gene per strain, against the "
-               "cross-strain mean. The only block whose value depends on the strain. "
-               "Genes edgeR dropped for low counts are filled with the train median "
-               "and flagged by missing__rnaseq"),
+               "cross-strain mean. The only block whose value depends on the "
+               "strain. Genes edgeR dropped for low counts are filled with the "
+               "train median and flagged by missing__rnaseq"),
 }
 
+
 def parse_args():
-    """
-    parsing the arguments from the command line
-    """
-    p = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    
-    p.add_argument("--split", choices=["random", "smart"], default="random",
-                   help="which gene split to read from %s" % SPLIT_DIR)
-    
-    p.add_argument("--data", nargs="+", choices=sorted(BLOCKS), required=True,
-                   help="one or more feature tables, concatenated. "
-                        + "; ".join(f"{k}: {d}" for k, (_, d) in BLOCKS.items()))
-    
-    p.add_argument("--out-dir", default=OUT_DIR)
-   
-    return p.parse_args()
+    parser.add_argument("--split", choices=["random", "smart"], default="random",
+                        help="which gene split to read from %s" % SPLIT_DIR)
+    parser.add_argument("--data", nargs="+", choices=sorted(BLOCKS), required=True,
+                        help="one or more feature tables, concatenated. "
+                             + "; ".join(f"{key}: {helptext}"
+                                         for key, (_, helptext) in BLOCKS.items()))
+    parser.add_argument("--out-dir", default=OUT_DIR)
+    return parser.parse_args()
+
+
+def score(predictions):
+    """
+    mse, rmse and r2 for a frame holding y_true and y_pred.
+
+    r2 is against the group's own variance, so a negative value means the model
+    does worse than predicting that group's mean.
+    """
+    mean_squared = ((predictions.y_true - predictions.y_pred) ** 2).mean()
+    return pd.Series({
+        "n": len(predictions),
+        "mse": mean_squared,
+        "rmse": np.sqrt(mean_squared),
+        "r2": 1 - mean_squared / predictions.y_true.var(ddof=0),
+    })
 
 
 def load_splits(split):
     """
     train/val/test long frames splits, one row per gene-strain pair.
 
-    Split is per gene: a gene is in exactly one of
-    train/val/test across all strains, so no gene leaks between splits.
+    Split is per gene: a gene is in exactly one of train/val/test across all
+    strains, so no gene leaks between splits.
     """
-    out = {}
-    for name in ("train", "val", "test"):
-        path = os.path.join(SPLIT_DIR, f"{name}_{split}.tsv")
-        out[name] = pd.read_csv(path, sep="\t")
-    return out
+    splits = {}
+    for split_name in ("train", "val", "test"):
+        path = os.path.join(SPLIT_DIR, f"{split_name}_{split}.tsv")
+        splits[split_name] = pd.read_csv(path, sep="\t")
+    return splits
+
+
+def build_features(splits, data):
+    """
+    Feature matrices for every split, fit on train genes only.
+    """
+    blocks = [BLOCKS[block_name][0]().fit(splits["train"]) for block_name in data]
+
+    feature_names = [name for block in blocks for name in block.feature_names()]
+    assert len(feature_names) == len(set(feature_names)), "feature tables share a column name"
+
+    features = {split_name: pd.concat([block.transform(frame) for block in blocks],
+                                      axis=1)
+                for split_name, frame in splits.items()}
+    for split_name, frame in features.items():
+        assert len(frame) == len(splits[split_name]), (f"{split_name}: {len(frame)} feature rows for " f"{len(splits[split_name])} split rows")
+    return blocks, features
 
 
 def main():
     args = parse_args()
-    data = list(dict.fromkeys(args.data))  # dedupe if multiple of the same data type is added to the command line
+    data = list(dict.fromkeys(args.data))  # dedupe repeated --data values
     splits = load_splits(args.split)
 
-     # ------- DATA -----------------------------------------------------------------------
-    # Setting up data: fit on train genes only, then transform every split with those numbers.
+    # ------- DATA --------------------------------------------------------
+    blocks, features = build_features(splits, data)
+    feature_arrays = {split_name: frame.to_numpy()
+                      for split_name, frame in features.items()}
+    columns = list(features["train"].columns)
+    print(f"features ready for {data}: {len(columns)} columns, "
+          f"{len(features['train'])} train rows", flush=True)
 
-    # Learn each block's train statistics: medians and scales for continuous,
-    # which columns get a missing-indicator for categorical.
-    blocks = [BLOCKS[name][0]().fit(splits["train"]) for name in data]
+    # ------- FIT AND SELECT ----------------------------------------------
+    # Each alpha is fit, scored on val, and dropped unless it is the best so
+    # far. Only one model per strain is ever held.
 
-    # Two tables shouldn't contribute the same column name, or concat would
-    # produce duplicates and the model would index the wrong weight.
-    names = [c for b in blocks for c in b.feature_names()]
-    assert len(names) == len(set(names)), "feature tables share a column name"
+    strains = sorted(splits["train"][STRAIN_COL].unique())
+    print(f"{len(ALPHAS)} alphas x {len(strains)} strains "
+          f"= {len(ALPHAS) * len(strains)} models\n", flush=True)
 
-    # X = {}
-    # # the feature data can be more than just one set of features (could be all of them)
-    # for name, df in splits.items():
-    #     # Features are per gene, so one row per gene is enough.
-    #     genes = pd.DataFrame({GENE_COL: df[GENE_COL].drop_duplicates()})
-    #     # Transform with the train numbers learned above, never this split's own.
-    #     X[name] = pd.concat([b.transform(genes) for b in blocks], axis=1)
+    best_models, chosen_alpha, all_scores, val_predictions = {}, {}, [], []
+    for strain_number, strain in enumerate(strains, 1):
+        started = time.time()
+        train_mask = (splits["train"][STRAIN_COL] == strain).to_numpy()
+        val_mask = (splits["val"][STRAIN_COL] == strain).to_numpy()
 
-    X = {name: pd.concat([b.transform(df) for b in blocks], axis=1) for name, df in splits.items()}
+        train_features = feature_arrays["train"][train_mask]
+        train_fitness = splits["train"][Y_COL].to_numpy()[train_mask]
+        val_features = feature_arrays["val"][val_mask]
+        val_fitness = splits["val"][Y_COL].to_numpy()[val_mask]
 
-    # transform() returns one row per row of the split frame, in order, so X and
-    # splits line up row for row. The model loop depends on that, so check it.
-    for name in X:
-        assert len(X[name]) == len(splits[name]), \
-            f"{name}: {len(X[name])} feature rows for {len(splits[name])} split rows"
+        best_so_far = None
+        for alpha in ALPHAS:
+            model = Ridge(alpha=alpha).fit(train_features, train_fitness)
+            predictions = pd.DataFrame({"y_true": val_fitness,
+                                        "y_pred": model.predict(val_features)})
+            scores = score(predictions)
+            all_scores.append({STRAIN_COL: strain, "alpha": alpha,
+                               **scores.to_dict()})
+            if best_so_far is None or scores.r2 > best_so_far[0]:
+                best_so_far = (scores.r2, alpha, model, predictions)
 
-    # One dense copy per split, outside the loop. Inside, this would rebuild a
-    # large array once per strain.
-    Xarr = {name: x.to_numpy() for name, x in X.items()}
+        best_r2, best_alpha, best_model, best_predictions = best_so_far
+        best_models[strain] = best_model
+        chosen_alpha[strain] = best_alpha
+        val_predictions.append(best_predictions.assign(
+            **{GENE_COL: splits["val"].loc[val_mask, GENE_COL].to_numpy(),
+               STRAIN_COL: strain, "alpha": best_alpha}))
 
-    # ------- MODELS ------------------------------------------------------
-    # One ridge model per strain per alpha. Nothing is selected and nothing is
-    # predicted here. Prediction and alpha selection happen in a later script,
-    # reading the bundle this one writes.
-
-    models = {}
-    for strain in sorted(splits["train"][STRAIN_COL].unique()):
-        # The index repeats a gene across its strains, so it is no longer a
-        # usable key. Select this strain's rows by position instead.
-        mask = (splits["train"][STRAIN_COL] == strain).to_numpy()
-
-        X_train = Xarr["train"][mask]
-        y_train = splits["train"][Y_COL].to_numpy()[mask]
-
-        models[strain] = {a: Ridge(alpha=a).fit(X_train, y_train) for a in ALPHAS}
-        print(f"{strain:10s} n_train={mask.sum():5d} "
-              f"n_features={X_train.shape[1]:5d}")
+        print(f"{strain_number:2d}/{len(strains)} {strain:10s} "
+              f"n_train={train_mask.sum():5d} best alpha {best_alpha:9.4g}  "
+              f"val r2 {best_r2:+.4f}  {time.time() - started:.0f}s", flush=True)
 
     # ------- SAVE --------------------------------------------------------
     os.makedirs(args.out_dir, exist_ok=True)
     tag = f"ridge_{args.split}_{'-'.join(data)}"
 
-    joblib.dump(
-        {
-            "models": models,                     # {strain: {alpha: Ridge}}
-            "blocks": blocks,                     # fitted, hold the train statistics
-            "columns": list(X["train"].columns),  # column order the weights assume
-            "alphas": list(ALPHAS),
-            "args": vars(args),                   # which split and data this was
-        },
-        f"{args.out_dir}/models_{tag}.joblib",
-        compress=3,
-    )
-    print(f"wrote {args.out_dir}/models_{tag}.joblib")
+    # The winners only. Blocks come along so test can be transformed the same
+    # way without refitting anything.
+    joblib.dump({"models": best_models, "blocks": blocks, "columns": columns,
+                 "alphas": list(ALPHAS), "chosen": chosen_alpha,
+                 "args": vars(args)},
+                f"{args.out_dir}/models_{tag}.joblib", compress=3)
 
-   
+    # Every alpha's val score, with the winner flagged.
+    metrics = pd.DataFrame(all_scores).astype({"n": int})
+    metrics["selected"] = [chosen_alpha[strain] == alpha for strain, alpha
+                           in zip(metrics[STRAIN_COL], metrics.alpha)]
+    metrics.to_csv(f"{args.out_dir}/metrics_{tag}_val.tsv", sep="\t", index=False)
+
+    pd.concat(val_predictions, ignore_index=True)[
+        [GENE_COL, STRAIN_COL, "alpha", "y_true", "y_pred"]].to_csv(
+        f"{args.out_dir}/predictions_{tag}_val.tsv.gz", sep="\t", index=False)
+
+    megabytes = os.path.getsize(f"{args.out_dir}/models_{tag}.joblib") / 1e6
+    print(f"\nwrote models_{tag}.joblib "
+          f"({megabytes:.0f} MB, {len(best_models)} models)")
+    print(f"wrote metrics_{tag}_val.tsv")
+    print(f"wrote predictions_{tag}_val.tsv.gz")
+
+
 if __name__ == "__main__":
     main()

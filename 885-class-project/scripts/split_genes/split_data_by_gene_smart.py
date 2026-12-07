@@ -45,7 +45,7 @@ PROTEIN_GROUPS = {
 
 # One gene, two entries: the gene merges to both entries and the fitness row is
 # duplicated. Both entries must be in the same split, then one copy is dropped.
-ONE_GENE_TWO_ENTRIES = ["YNL015W", "YNL067W-B"]
+ONE_GENE_TWO_ENTRIES = ["YNL067W-B"]
 
 # Net effect of the weird cases on the gene count: 3 added, 2 removed.
 

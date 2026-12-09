@@ -11,7 +11,7 @@ plt.xlabel("log2 fitness score")
 plt.ylabel("Gene-strain pairs") # The pooled histogram counts each gene once per strain. A gene appears up to 15 times, so each count is a gene-strain pair
 plt.axvline(0, color="black", lw=0.8)
 plt.title(f"All strains pooled (n = {len(long)})") # Pooled plot: n ≈ number of genes × 15 strains
-plt.savefig("figures/all_strains_distribution.png")
+plt.savefig("results/figures/all_strains_distribution.png")
 
 fs_df = pd.read_csv("data/oe/prepped/fitness_scores.csv", sep="\t", header=0, index_col="UID")
 
@@ -28,4 +28,4 @@ for ax in axes[:, 0]:
     ax.set_ylabel("Genes") # a gene appears once per strain plot
 
 fig.tight_layout()
-plt.savefig("figures/per_strain_distribution.png")
+plt.savefig("results/figures/per_strain_distribution.png")
